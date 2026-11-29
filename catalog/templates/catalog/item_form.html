@@ -1,0 +1,32 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% if is_edit %}Edit item{% else %}Add item{% endif %} — LooksMneti</title>
+    <link rel="stylesheet" href="{% static 'catalog/style.css' %}">
+</head>
+<body class="form-page">
+    <header class="site-header">
+        <a class="back-link" href="{% url 'catalog_list' %}">← Back</a>
+        <a class="wordmark" href="{% url 'catalog_list' %}">LooksMneti</a>
+        <span></span>
+    </header>
+    <main class="admin-main">
+        <section class="admin-heading">
+            <p class="eyebrow">Staff tools</p>
+            <h1>{% if is_edit %}Edit piece{% else %}Add a piece{% endif %}</h1>
+        </section>
+        <form class="item-form" method="post" enctype="multipart/form-data">
+            {% csrf_token %}
+            {{ form.as_p }}
+            <p class="form-help">Choose an existing category or enter a new one. Select multiple product images with Ctrl or Shift. The first image will be used as the primary image.</p>
+            <div class="form-actions">
+                <button type="submit">{% if is_edit %}Save changes{% else %}Create piece{% endif %}</button>
+                <a href="{% url 'catalog_list' %}">Cancel</a>
+            </div>
+        </form>
+    </main>
+</body>
+</html>

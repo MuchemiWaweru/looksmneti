@@ -1,0 +1,117 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LooksMneti — Collection archive</title>
+    <link rel="stylesheet" href="{% static 'catalog/style.css' %}">
+</head>
+<body>
+    {% include "catalog/includes/site_header.html" %}
+
+    <main>
+        <section class="catalog-intro" aria-labelledby="catalog-title">
+            <p class="eyebrow">Collection archive</p>
+            <h1 id="catalog-title">{% if search_query %}Search{% elif category_filter %}Selected collection{% else %}New pieces{% endif %}</h1>
+        </section>
+
+        <section class="filter-panel" aria-label="Catalog filters">
+            <form method="get" class="filter-form">
+                <label class="search-field">
+                    <span class="visually-hidden">Search items</span>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4 4"></path></svg>
+                    <input type="search" name="search" placeholder="Search pieces" value="{{ search_query }}">
+                </label>
+
+                <label>
+                    <span class="visually-hidden">Category</span>
+                    <select name="category">
+                        <option value="">All categories</option>
+                        {% for cat in categories %}
+                            <option value="{{ cat.id }}" {% if cat.id|stringformat:"s" == category_filter %}selected{% endif %}>{{ cat.name }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+
+                <label>
+                    <span class="visually-hidden">Status</span>
+                    <select name="status">
+                        <option value="">All status</option>
+                        <option value="available" {% if status_filter == "available" %}selected{% endif %}>Available</option>
+                        <option value="out_of_stock" {% if status_filter == "out_of_stock" %}selected{% endif %}>Out of stock</option>
+                    </select>
+                </label>
+
+                <label class="size-field">
+                    <span class="visually-hidden">Size</span>
+                    <input type="text" name="size" placeholder="Size" value="{{ size_filter }}">
+                </label>
+
+                <div class="price-fields">
+                    <label>
+                        <span class="visually-hidden">Minimum price</span>
+                        <input type="number" name="min_price" placeholder="Min KES" value="{{ min_price }}">
+                    </label>
+                    <span aria-hidden="true">—</span>
+                    <label>
+                        <span class="visually-hidden">Maximum price</span>
+                        <input type="number" name="max_price" placeholder="Max KES" value="{{ max_price }}">
+                    </label>
+                </div>
+
+                <button class="filter-submit" type="submit">Apply</button>
+                {% if search_query or category_filter or status_filter or size_filter or min_price or max_price %}
+                    <a class="clear-filter" href="{% url 'catalog_list' %}">Clear</a>
+                {% endif %}
+            </form>
+        </section>
+
+        <section class="catalog-grid" id="catalog-grid" aria-label="Catalog items">
+            {% for item in items %}
+                <article class="product-card" data-product-card>
+                    <div class="product-image-wrap">
+                        {% if item.status == "out_of_stock" %}
+                            <span class="availability">Sold out</span>
+                        {% endif %}
+                        <img class="product-photo is-active" src="{{ item.picture.url }}" alt="{{ item.name }}" loading="lazy">
+                        {% for image in item.images.all %}
+                            <img class="product-photo" src="{{ image.image.url }}" alt="" aria-hidden="true" loading="lazy">
+                        {% endfor %}
+
+                        {% if is_lookstaff %}
+                            <div class="staff-actions">
+                                <a href="{% url 'edit_item' item.id %}">Edit</a>
+                                <a href="{% url 'delete_item' item.id %}" onclick="return confirm('Delete {{ item.name|escapejs }}?')">Delete</a>
+                            </div>
+                        {% endif %}
+                    </div>
+                    <div class="product-details">
+                        <div>
+                            <p class="product-category">{{ item.category.name }}</p>
+                            <h2>{{ item.name }}</h2>
+                        </div>
+                        <p class="product-price">KES {{ item.price }}</p>
+                    </div>
+                    <div class="product-meta">
+                        <span>Size {{ item.size }}</span>
+                        <span>{{ item.quantity }} available</span>
+                    </div>
+                </article>
+            {% empty %}
+                <div class="empty-state">
+                    <p>No pieces found.</p>
+                    <a href="{% url 'catalog_list' %}">View the full collection</a>
+                </div>
+            {% endfor %}
+        </section>
+    </main>
+
+    <footer id="site-footer">
+        <a class="footer-wordmark" href="{% url 'home' %}">LooksMneti</a>
+        <p>Objects for everyday life.</p>
+    </footer>
+
+    <script src="{% static 'catalog/script.js' %}"></script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+<header class="site-header">
+    <a class="wordmark" href="{% url 'home' %}" aria-label="LooksMneti home">LooksMneti</a>
+
+    <nav class="site-nav" aria-label="Main navigation">
+        <details class="nav-dropdown">
+            <summary>Clothing</summary>
+            <div class="dropdown-menu">
+                {% for category in clothing_categories %}
+                    <a href="{% url 'catalog_list' %}?category={{ category.id }}">{{ category.name }}</a>
+                {% empty %}
+                    <a href="{% url 'catalog_list' %}">Browse clothing</a>
+                {% endfor %}
+            </div>
+        </details>
+        <details class="nav-dropdown">
+            <summary>Accessories</summary>
+            <div class="dropdown-menu">
+                {% for category in accessory_categories %}
+                    <a href="{% url 'catalog_list' %}?category={{ category.id }}">{{ category.name }}</a>
+                {% empty %}
+                    <a href="{% url 'catalog_list' %}">Browse accessories</a>
+                {% endfor %}
+            </div>
+        </details>
+        <details class="nav-dropdown">
+            <summary>Collections</summary>
+            <div class="dropdown-menu">
+                <a href="{% url 'catalog_list' %}">All pieces</a>
+                {% for category in categories %}
+                    <a href="{% url 'catalog_list' %}?category={{ category.id }}">{{ category.name }}</a>
+                {% endfor %}
+            </div>
+        </details>
+        <details class="nav-dropdown">
+            <summary>Victims of Looks</summary>
+            <div class="dropdown-menu">
+                <a href="{% url 'catalog_list' %}">Discover the archive</a>
+            </div>
+        </details>
+    </nav>
+
+    {% if is_catalog_user %}
+        <div class="header-actions">
+            {% if is_product_page %}
+                <button class="icon-button search-trigger" type="button" aria-label="Open search">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4 4"></path></svg>
+                    <span>Search</span>
+                </button>
+            {% endif %}
+            {% if is_lookstaff %}
+                <a class="staff-link" href="{% url 'add_item' %}">Add</a>
+            {% endif %}
+            <form method="post" action="{% url 'registered_id_logout' %}">
+                {% csrf_token %}
+                <button class="sign-out" type="submit">Sign out</button>
+            </form>
+        </div>
+    {% endif %}
+</header>

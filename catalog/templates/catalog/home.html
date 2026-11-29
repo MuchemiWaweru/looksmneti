@@ -1,0 +1,46 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LooksMneti — Wear what feels like you</title>
+    <link rel="stylesheet" href="{% static 'catalog/style.css' %}">
+</head>
+<body class="home-page">
+    {% include "catalog/includes/site_header.html" %}
+
+    <main>
+        <section class="home-hero" aria-labelledby="home-title">
+            <div class="home-hero-copy">
+                <p class="eyebrow">A wardrobe with a point of view</p>
+                <h1 id="home-title">Wear what<br>feels <em>like you.</em></h1>
+                <p class="home-deck">Good pieces, found with curiosity. A little unexpected, always yours.</p>
+                <a class="home-cta" href="{% url 'catalog_list' %}">Explore the collection <span aria-hidden="true">↘</span></a>
+                <p class="home-note">Independent finds · LooksMneti</p>
+            </div>
+            <figure class="home-hero-image">
+                <img src="/media/ribazalooks.jpg" alt="LooksMneti's sunlit collage campaign artwork">
+                <figcaption>Made for the looks that are unmistakably yours.</figcaption>
+            </figure>
+            <span class="home-hero-mark" aria-hidden="true">LOOKS<br>GOOD<br>ON YOU</span>
+        </section>
+        <section class="home-collection-heading" aria-labelledby="collection-title">
+            <div>
+                <p class="eyebrow">The LooksMneti edit</p>
+                <h2 id="collection-title">Find your next favourite.</h2>
+            </div>
+            <p>One-of-a-kind finds for getting dressed<br>and going your own way.<br>
+                <a href="{% url 'catalog_list' %}">Browse the collection <span aria-hidden="true">↗</span></a>
+            </p>
+        </section>
+    </main>
+
+    <footer id="site-footer">
+        <a class="footer-wordmark" href="{% url 'home' %}">LooksMneti</a>
+        <p>Objects for everyday life.</p>
+    </footer>
+
+    <script src="{% static 'catalog/script.js' %}"></script>
+</body>
+</html>

@@ -1,0 +1,38 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sign in — LooksMneti</title>
+    <link rel="stylesheet" href="{% static 'catalog/style.css' %}">
+</head>
+<body class="login-page">
+    {% include "catalog/includes/site_header.html" %}
+    <main class="login-shell">
+        <section class="login-panel">
+            <div>
+                <p class="eyebrow">Private archive</p>
+                <h1>Sign in</h1>
+            </div>
+            {% if messages %}
+                {% for message in messages %}
+                    <p class="login-message">{{ message }}</p>
+                {% endfor %}
+            {% endif %}
+            <form id="login-form" method="post">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{{ next }}">
+                <label for="registered_id">Registered ID</label>
+                <input id="registered_id" type="text" name="registered_id" required autofocus autocomplete="off">
+                <button type="submit">Continue</button>
+            </form>
+        </section>
+    </main>
+    <footer id="site-footer">
+        <a class="footer-wordmark" href="{% url 'registered_id_login' %}">LooksMneti</a>
+        <p>Objects for everyday life.</p>
+    </footer>
+    <script src="{% static 'catalog/script.js' %}"></script>
+</body>
+</html>
