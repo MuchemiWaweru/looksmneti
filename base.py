@@ -1,291 +1,272 @@
-import logging
-from inspect import iscoroutinefunction, markcoroutinefunction
-from urllib.parse import urlparse
+from collections.abc import Callable
+from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
+from inspect import isclass, iscoroutinefunction
+from typing import Any
 
-from django.core.exceptions import ImproperlyConfigured
-from django.http import (
-    HttpResponse,
-    HttpResponseGone,
-    HttpResponseNotAllowed,
-    HttpResponsePermanentRedirect,
-    HttpResponseRedirect,
-)
-from django.template.response import TemplateResponse
-from django.urls import reverse
-from django.utils.decorators import classonlymethod
-from django.utils.functional import classproperty
-from django.utils.log import log_response
+from asgiref.sync import async_to_sync, sync_to_async
 
-logger = logging.getLogger("django.request")
+from django.db.models.enums import TextChoices
+from django.utils.json import normalize_json
+from django.utils.module_loading import import_string
+from django.utils.translation import pgettext_lazy
 
+from .exceptions import TaskResultMismatch
 
-class ContextMixin:
-    """
-    A default context mixin that passes the keyword arguments received by
-    get_context_data() as the template context.
-    """
-
-    extra_context = None
-
-    def get_context_data(self, **kwargs):
-        kwargs.setdefault("view", self)
-        if self.extra_context is not None:
-            kwargs.update(self.extra_context)
-        return kwargs
+DEFAULT_TASK_BACKEND_ALIAS = "default"
+DEFAULT_TASK_PRIORITY = 0
+DEFAULT_TASK_QUEUE_NAME = "default"
+TASK_MAX_PRIORITY = 100
+TASK_MIN_PRIORITY = -100
+TASK_REFRESH_ATTRS = {
+    "errors",
+    "_return_value",
+    "finished_at",
+    "started_at",
+    "last_attempted_at",
+    "status",
+    "enqueued_at",
+    "worker_ids",
+}
 
 
-class View:
-    """
-    Intentionally simple parent class for all views. Only implements
-    dispatch-by-method and simple sanity checking.
-    """
+class TaskResultStatus(TextChoices):
+    # The Task has just been enqueued, or is ready to be executed again.
+    READY = ("READY", pgettext_lazy("Task", "Ready"))
+    # The Task is currently running.
+    RUNNING = ("RUNNING", pgettext_lazy("Task", "Running"))
+    # The Task raised an exception during execution, or was unable to start.
+    FAILED = ("FAILED", pgettext_lazy("Task", "Failed"))
+    # The Task has finished running successfully.
+    SUCCESSFUL = ("SUCCESSFUL", pgettext_lazy("Task", "Successful"))
 
-    http_method_names = [
-        "get",
-        "post",
-        "put",
-        "patch",
-        "delete",
-        "head",
-        "options",
-        "trace",
-    ]
 
-    def __init__(self, **kwargs):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Task:
+    func: Callable[..., Any]  # The Task function.
+    priority: int = DEFAULT_TASK_PRIORITY
+    backend: str = DEFAULT_TASK_BACKEND_ALIAS
+    queue_name: str = DEFAULT_TASK_QUEUE_NAME
+    run_after: datetime | None = None  # The earliest this Task will run.
+
+    # Whether the Task receives the Task context when executed.
+    takes_context: bool = False
+
+    def __post_init__(self):
+        self.get_backend().validate_task(self)
+
+    @classmethod
+    def _reconstruct(cls, kwargs):
+        func_path = kwargs["func"]
+        try:
+            func = import_string(func_path)
+            kwargs["func"] = func.func
+        except (ImportError, AttributeError) as e:
+            msg = f"Expected {func_path!r} to point to a Task instance."
+            raise ValueError(msg) from e
+        return cls(**kwargs)
+
+    def __reduce__(self):
+        kwargs = {f.name: getattr(self, f.name) for f in fields(self)}
+        kwargs["func"] = self.module_path
+
+        return (self.__class__._reconstruct, (kwargs,))
+
+    @property
+    def name(self):
+        return self.func.__name__
+
+    def using(
+        self,
+        *,
+        priority=None,
+        queue_name=None,
+        run_after=None,
+        backend=None,
+    ):
+        """Create a new Task with modified defaults."""
+
+        changes = {}
+        if priority is not None:
+            changes["priority"] = priority
+        if queue_name is not None:
+            changes["queue_name"] = queue_name
+        if run_after is not None:
+            changes["run_after"] = run_after
+        if backend is not None:
+            changes["backend"] = backend
+        return replace(self, **changes)
+
+    def enqueue(self, *args, **kwargs):
+        """Queue up the Task to be executed."""
+        return self.get_backend().enqueue(self, args, kwargs)
+
+    async def aenqueue(self, *args, **kwargs):
+        """Queue up the Task to be executed."""
+        return await self.get_backend().aenqueue(self, args, kwargs)
+
+    def get_result(self, result_id):
         """
-        Constructor. Called in the URLconf; can contain helpful extra
-        keyword arguments, and other things.
-        """
-        # Go through keyword arguments, and either save their values to our
-        # instance, or raise an error.
-        for key, value in kwargs.items():
-            setattr(self, key, value)
+        Retrieve a task result by id.
 
-    @classproperty
-    def view_is_async(cls):
-        handlers = [
-            getattr(cls, method)
-            for method in cls.http_method_names
-            if (method != "options" and hasattr(cls, method))
-        ]
-        if not handlers:
-            return False
-        is_async = iscoroutinefunction(handlers[0])
-        if not all(iscoroutinefunction(h) == is_async for h in handlers[1:]):
-            raise ImproperlyConfigured(
-                f"{cls.__qualname__} HTTP handlers must either be all sync or all "
-                "async."
+        Raise TaskResultDoesNotExist if such result does not exist, or raise
+        TaskResultMismatch if the result exists but belongs to another Task.
+        """
+        result = self.get_backend().get_result(result_id)
+        if result.task.func != self.func:
+            raise TaskResultMismatch(
+                f"Task does not match (received {result.task.module_path!r})"
             )
-        return is_async
+        return result
 
-    @classonlymethod
-    def as_view(cls, **initkwargs):
-        """Main entry point for a request-response process."""
-        for key in initkwargs:
-            if key in cls.http_method_names:
-                raise TypeError(
-                    "The method name %s is not accepted as a keyword argument "
-                    "to %s()." % (key, cls.__name__)
-                )
-            if not hasattr(cls, key):
-                raise TypeError(
-                    "%s() received an invalid keyword %r. as_view "
-                    "only accepts arguments that are already "
-                    "attributes of the class." % (cls.__name__, key)
-                )
+    async def aget_result(self, result_id):
+        """See get_result()."""
+        result = await self.get_backend().aget_result(result_id)
+        if result.task.func != self.func:
+            raise TaskResultMismatch(
+                f"Task does not match (received {result.task.module_path!r})"
+            )
+        return result
 
-        def view(request, *args, **kwargs):
-            self = cls(**initkwargs)
-            self.setup(request, *args, **kwargs)
-            if not hasattr(self, "request"):
-                raise AttributeError(
-                    "%s instance has no 'request' attribute. Did you override "
-                    "setup() and forget to call super()?" % cls.__name__
-                )
-            return self.dispatch(request, *args, **kwargs)
+    def call(self, *args, **kwargs):
+        if iscoroutinefunction(self.func):
+            return async_to_sync(self.func)(*args, **kwargs)
+        return self.func(*args, **kwargs)
 
-        view.view_class = cls
-        view.view_initkwargs = initkwargs
+    async def acall(self, *args, **kwargs):
+        if iscoroutinefunction(self.func):
+            return await self.func(*args, **kwargs)
+        return await sync_to_async(self.func)(*args, **kwargs)
 
-        # __name__ and __qualname__ are intentionally left unchanged as
-        # view_class should be used to robustly determine the name of the view
-        # instead.
-        view.__doc__ = cls.__doc__
-        view.__module__ = cls.__module__
-        view.__annotations__ = cls.dispatch.__annotations__
-        # Copy possible attributes set by decorators, e.g. @csrf_exempt, from
-        # the dispatch method.
-        view.__dict__.update(cls.dispatch.__dict__)
+    def get_backend(self):
+        from . import task_backends
 
-        # Mark the callback if the view class is async.
-        if cls.view_is_async:
-            markcoroutinefunction(view)
+        return task_backends[self.backend]
 
-        return view
+    @property
+    def module_path(self):
+        return f"{self.func.__module__}.{self.func.__qualname__}"
 
-    def setup(self, request, *args, **kwargs):
-        """Initialize attributes shared by all view methods."""
-        if hasattr(self, "get") and not hasattr(self, "head"):
-            self.head = self.get
-        self.request = request
-        self.args = args
-        self.kwargs = kwargs
 
-    def dispatch(self, request, *args, **kwargs):
-        # Try to dispatch to the right method; if a method doesn't exist,
-        # defer to the error handler. Also defer to the error handler if the
-        # request method isn't on the approved list.
-        method = request.method.lower()
-        if method in self.http_method_names:
-            handler = getattr(self, method, self.http_method_not_allowed)
-        else:
-            handler = self.http_method_not_allowed
-        return handler(request, *args, **kwargs)
+def task(
+    function=None,
+    *,
+    priority=DEFAULT_TASK_PRIORITY,
+    queue_name=DEFAULT_TASK_QUEUE_NAME,
+    backend=DEFAULT_TASK_BACKEND_ALIAS,
+    takes_context=False,
+    **kwargs,
+):
+    from . import task_backends
 
-    def http_method_not_allowed(self, request, *args, **kwargs):
-        response = HttpResponseNotAllowed(self._allowed_methods())
-        log_response(
-            "Method Not Allowed (%s): %s",
-            request.method,
-            request.path,
-            response=response,
-            request=request,
+    if "run_after" in kwargs:
+        raise TypeError(
+            "run_after cannot be defined statically with the @task decorator. "
+            "Use .using(run_after=...) to set it dynamically."
         )
 
-        if self.view_is_async:
-
-            async def func():
-                return response
-
-            return func()
-        else:
-            return response
-
-    def options(self, request, *args, **kwargs):
-        """Handle responding to requests for the OPTIONS HTTP verb."""
-        response = HttpResponse()
-        response.headers["Allow"] = ", ".join(self._allowed_methods())
-        response.headers["Content-Length"] = "0"
-
-        if self.view_is_async:
-
-            async def func():
-                return response
-
-            return func()
-        else:
-            return response
-
-    def _allowed_methods(self):
-        return [m.upper() for m in self.http_method_names if hasattr(self, m)]
-
-
-class TemplateResponseMixin:
-    """A mixin that can be used to render a template."""
-
-    template_name = None
-    template_engine = None
-    response_class = TemplateResponse
-    content_type = None
-
-    def render_to_response(self, context, **response_kwargs):
-        """
-        Return a response, using the `response_class` for this view, with a
-        template rendered with the given context.
-
-        Pass response_kwargs to the constructor of the response class.
-        """
-        response_kwargs.setdefault("content_type", self.content_type)
-        return self.response_class(
-            request=self.request,
-            template=self.get_template_names(),
-            context=context,
-            using=self.template_engine,
-            **response_kwargs,
+    def wrapper(f):
+        return task_backends[backend].task_class(
+            func=f,
+            priority=priority,
+            queue_name=queue_name,
+            backend=backend,
+            takes_context=takes_context,
+            **kwargs,
         )
 
-    def get_template_names(self):
-        """
-        Return a list of template names to be used for the request. Must return
-        a list. May not be called if render_to_response() is overridden.
-        """
-        if self.template_name is None:
-            raise ImproperlyConfigured(
-                "TemplateResponseMixin requires either a definition of "
-                "'template_name' or an implementation of 'get_template_names()'"
+    if function:
+        return wrapper(function)
+    return wrapper
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TaskError:
+    exception_class_path: str
+    traceback: str
+
+    @property
+    def exception_class(self):
+        # Lazy resolve the exception class.
+        exception_class = import_string(self.exception_class_path)
+
+        if not isclass(exception_class) or not issubclass(
+            exception_class, BaseException
+        ):
+            raise ValueError(
+                f"{self.exception_class_path!r} does not reference a valid exception."
             )
-        else:
-            return [self.template_name]
+        return exception_class
 
 
-class TemplateView(TemplateResponseMixin, ContextMixin, View):
-    """
-    Render a template. Pass keyword arguments from the URLconf to the context.
-    """
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TaskResult:
+    task: Task
 
-    def get(self, request, *args, **kwargs):
-        context = self.get_context_data(**kwargs)
-        return self.render_to_response(context)
+    id: str  # Unique identifier for the task result.
+    status: TaskResultStatus
+    enqueued_at: datetime | None  # Time the task was enqueued.
+    started_at: datetime | None  # Time the task was started.
+    finished_at: datetime | None  # Time the task was finished.
 
+    # Time the task was last attempted to be run.
+    last_attempted_at: datetime | None
 
-class RedirectView(View):
-    """Provide a redirect on any GET request."""
+    args: list[Any]  # Arguments to pass to the task function.
+    kwargs: dict[str, Any]  # Keyword arguments to pass to the task function.
+    backend: str
+    errors: list[TaskError]  # Errors raised when running the task.
+    worker_ids: list[str]  # Workers which have processed the task.
 
-    permanent = False
-    url = None
-    pattern_name = None
-    query_string = False
-    preserve_request = False
+    _return_value: Any | None = field(init=False, default=None)
 
-    def get_redirect_url(self, *args, **kwargs):
+    def __post_init__(self):
+        object.__setattr__(self, "args", normalize_json(self.args))
+        object.__setattr__(self, "kwargs", normalize_json(self.kwargs))
+
+    @property
+    def return_value(self):
         """
-        Return the URL redirect to. Keyword arguments from the URL pattern
-        match generating the redirect request are provided as kwargs to this
-        method.
+        The return value of the task.
+
+        If the task didn't succeed, an exception is raised.
+        This is to distinguish against the task returning None.
         """
-        if self.url:
-            url = self.url % kwargs
-        elif self.pattern_name:
-            url = reverse(self.pattern_name, args=args, kwargs=kwargs)
+        if self.status == TaskResultStatus.SUCCESSFUL:
+            return self._return_value
+        elif self.status == TaskResultStatus.FAILED:
+            raise ValueError("Task failed")
         else:
-            return None
+            raise ValueError("Task has not finished yet")
 
-        args = self.request.META.get("QUERY_STRING", "")
-        if args and self.query_string:
-            if urlparse(url).query:
-                url = f"{url}&{args}"
-            else:
-                url = f"{url}?{args}"
-        return url
+    @property
+    def is_finished(self):
+        return self.status in {TaskResultStatus.FAILED, TaskResultStatus.SUCCESSFUL}
 
-    def get(self, request, *args, **kwargs):
-        url = self.get_redirect_url(*args, **kwargs)
-        if url:
-            if self.permanent:
-                return HttpResponsePermanentRedirect(
-                    url, preserve_request=self.preserve_request
-                )
-            else:
-                return HttpResponseRedirect(url, preserve_request=self.preserve_request)
-        else:
-            response = HttpResponseGone()
-            log_response("Gone: %s", request.path, response=response, request=request)
-            return response
+    @property
+    def attempts(self):
+        return len(self.worker_ids)
 
-    def head(self, request, *args, **kwargs):
-        return self.get(request, *args, **kwargs)
+    def refresh(self):
+        """Reload the cached task data from the task store."""
+        refreshed_task = self.task.get_backend().get_result(self.id)
 
-    def post(self, request, *args, **kwargs):
-        return self.get(request, *args, **kwargs)
+        for attr in TASK_REFRESH_ATTRS:
+            object.__setattr__(self, attr, getattr(refreshed_task, attr))
 
-    def options(self, request, *args, **kwargs):
-        return self.get(request, *args, **kwargs)
+    async def arefresh(self):
+        """
+        Reload the cached task data from the task store
+        """
+        refreshed_task = await self.task.get_backend().aget_result(self.id)
+        for attr in TASK_REFRESH_ATTRS:
+            object.__setattr__(self, attr, getattr(refreshed_task, attr))
 
-    def delete(self, request, *args, **kwargs):
-        return self.get(request, *args, **kwargs)
 
-    def put(self, request, *args, **kwargs):
-        return self.get(request, *args, **kwargs)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TaskContext:
+    task_result: TaskResult
 
-    def patch(self, request, *args, **kwargs):
-        return self.get(request, *args, **kwargs)
+    @property
+    def attempt(self):
+        return self.task_result.attempts

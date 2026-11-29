@@ -1,83 +1,100 @@
-from functools import wraps
-from inspect import iscoroutinefunction
+from django.core.cache import InvalidCacheBackendError, caches
+from django.core.cache.utils import make_template_fragment_key
+from django.template import Library, Node, TemplateSyntaxError, VariableDoesNotExist
 
-from django.middleware.cache import CacheMiddleware
-from django.utils.cache import add_never_cache_headers, patch_cache_control
-from django.utils.decorators import decorator_from_middleware_with_args
-
-
-def cache_page(timeout, *, cache=None, key_prefix=None):
-    """
-    Decorator for views that tries getting the page from the cache and
-    populates the cache if the page isn't in the cache yet.
-
-    The cache is keyed by the URL and some data from the headers.
-    Additionally there is the key prefix that is used to distinguish different
-    cache areas in a multi-site setup. You could use the
-    get_current_site().domain, for example, as that is unique across a Django
-    project.
-
-    Additionally, all headers from the response's Vary header will be taken
-    into account on caching -- just like the middleware does.
-    """
-    return decorator_from_middleware_with_args(CacheMiddleware)(
-        page_timeout=timeout,
-        cache_alias=cache,
-        key_prefix=key_prefix,
-    )
+register = Library()
 
 
-def _check_request(request, decorator_name):
-    # Ensure argument looks like a request.
-    if not hasattr(request, "META"):
-        raise TypeError(
-            f"{decorator_name} didn't receive an HttpRequest. If you are "
-            "decorating a classmethod, be sure to use @method_decorator."
-        )
+class CacheNode(Node):
+    def __init__(self, nodelist, expire_time_var, fragment_name, vary_on, cache_name):
+        self.nodelist = nodelist
+        self.expire_time_var = expire_time_var
+        self.fragment_name = fragment_name
+        self.vary_on = vary_on
+        self.cache_name = cache_name
 
-
-def cache_control(**kwargs):
-    def _cache_controller(viewfunc):
-        if iscoroutinefunction(viewfunc):
-
-            async def _view_wrapper(request, *args, **kw):
-                _check_request(request, "cache_control")
-                response = await viewfunc(request, *args, **kw)
-                patch_cache_control(response, **kwargs)
-                return response
-
+    def render(self, context):
+        try:
+            expire_time = self.expire_time_var.resolve(context)
+        except VariableDoesNotExist:
+            raise TemplateSyntaxError(
+                '"cache" tag got an unknown variable: %r' % self.expire_time_var.var
+            )
+        if expire_time is not None:
+            try:
+                expire_time = int(expire_time)
+            except (ValueError, TypeError):
+                raise TemplateSyntaxError(
+                    '"cache" tag got a non-integer timeout value: %r' % expire_time
+                )
+        if self.cache_name:
+            try:
+                cache_name = self.cache_name.resolve(context)
+            except VariableDoesNotExist:
+                raise TemplateSyntaxError(
+                    '"cache" tag got an unknown variable: %r' % self.cache_name.var
+                )
+            try:
+                fragment_cache = caches[cache_name]
+            except InvalidCacheBackendError:
+                raise TemplateSyntaxError(
+                    "Invalid cache name specified for cache tag: %r" % cache_name
+                )
         else:
+            try:
+                fragment_cache = caches["template_fragments"]
+            except InvalidCacheBackendError:
+                fragment_cache = caches["default"]
 
-            def _view_wrapper(request, *args, **kw):
-                _check_request(request, "cache_control")
-                response = viewfunc(request, *args, **kw)
-                patch_cache_control(response, **kwargs)
-                return response
-
-        return wraps(viewfunc)(_view_wrapper)
-
-    return _cache_controller
+        vary_on = [var.resolve(context) for var in self.vary_on]
+        cache_key = make_template_fragment_key(self.fragment_name, vary_on)
+        value = fragment_cache.get(cache_key)
+        if value is None:
+            value = self.nodelist.render(context)
+            fragment_cache.set(cache_key, value, expire_time)
+        return value
 
 
-def never_cache(view_func):
+@register.tag("cache")
+def do_cache(parser, token):
     """
-    Decorator that adds headers to a response so that it will never be cached.
+    This will cache the contents of a template fragment for a given amount
+    of time.
+
+    Usage::
+
+        {% load cache %}
+        {% cache [expire_time] [fragment_name] %}
+            .. some expensive processing ..
+        {% endcache %}
+
+    This tag also supports varying by a list of arguments::
+
+        {% load cache %}
+        {% cache [expire_time] [fragment_name] [var1] [var2] .. %}
+            .. some expensive processing ..
+        {% endcache %}
+
+    Optionally the cache to use may be specified thus::
+
+        {% cache .... using="cachename" %}
+
+    Each unique set of arguments will result in a unique cache entry.
     """
-
-    if iscoroutinefunction(view_func):
-
-        async def _view_wrapper(request, *args, **kwargs):
-            _check_request(request, "never_cache")
-            response = await view_func(request, *args, **kwargs)
-            add_never_cache_headers(response)
-            return response
-
+    nodelist = parser.parse(("endcache",))
+    parser.delete_first_token()
+    tokens = token.split_contents()
+    if len(tokens) < 3:
+        raise TemplateSyntaxError("'%r' tag requires at least 2 arguments." % tokens[0])
+    if len(tokens) > 3 and tokens[-1].startswith("using="):
+        cache_name = parser.compile_filter(tokens[-1].removeprefix("using="))
+        tokens = tokens[:-1]
     else:
-
-        def _view_wrapper(request, *args, **kwargs):
-            _check_request(request, "never_cache")
-            response = view_func(request, *args, **kwargs)
-            add_never_cache_headers(response)
-            return response
-
-    return wraps(view_func)(_view_wrapper)
+        cache_name = None
+    return CacheNode(
+        nodelist,
+        parser.compile_filter(tokens[1]),
+        tokens[2],  # fragment_name can't be a variable.
+        [parser.compile_filter(t) for t in tokens[3:]],
+        cache_name,
+    )
