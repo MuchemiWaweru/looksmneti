@@ -1,11 +1,10 @@
-"""
-Django validation and HTML form handling.
+"""Multi-consumer multi-producer dispatching mechanism
+
+Originally based on pydispatch (BSD)
+https://pypi.org/project/PyDispatcher/2.0.1/
+See license.txt for original license.
+
+Heavily modified for Django's purposes.
 """
 
-from django.core.exceptions import ValidationError  # NOQA
-from django.forms.boundfield import *  # NOQA
-from django.forms.fields import *  # NOQA
-from django.forms.forms import *  # NOQA
-from django.forms.formsets import *  # NOQA
-from django.forms.models import *  # NOQA
-from django.forms.widgets import *  # NOQA
+from django.dispatch.dispatcher import Signal, receiver  # NOQA
