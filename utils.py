@@ -1,246 +1,81 @@
-import json
-from collections import UserList
-
-from django.conf import settings
-from django.core.exceptions import ValidationError
-from django.forms.renderers import get_default_renderer
-from django.utils import timezone
-from django.utils.html import escape, format_html_join
-from django.utils.safestring import mark_safe
-from django.utils.translation import gettext_lazy as _
+import functools
+from collections import namedtuple
 
 
-def pretty_name(name):
-    """Convert 'first_name' to 'First name'."""
-    if not name:
-        return ""
-    return name.replace("_", " ").capitalize()
-
-
-def flatatt(attrs):
+def make_model_tuple(model):
     """
-    Convert a dictionary of attributes to a single string.
-    The returned string will contain a leading space followed by key="value",
-    XML-style pairs. In the case of a boolean value, the key will appear
-    without a value. It is assumed that the keys do not need to be
-    XML-escaped. If the passed dictionary is empty, then return an empty
-    string.
-
-    The result is passed through 'mark_safe' (by way of 'format_html_join').
+    Take a model or a string of the form "app_label.ModelName" and return a
+    corresponding ("app_label", "modelname") tuple. If a tuple is passed in,
+    assume it's a valid model tuple already and return it unchanged.
     """
-    key_value_attrs = []
-    boolean_attrs = []
-    for attr, value in attrs.items():
-        if isinstance(value, bool):
-            if value:
-                boolean_attrs.append((attr,))
-        elif value is not None:
-            key_value_attrs.append((attr, value))
+    try:
+        if isinstance(model, tuple):
+            model_tuple = model
+        elif isinstance(model, str):
+            app_label, model_name = model.split(".")
+            model_tuple = app_label, model_name.lower()
+        else:
+            model_tuple = model._meta.app_label, model._meta.model_name
+        assert len(model_tuple) == 2
+        return model_tuple
+    except (ValueError, AssertionError):
+        raise ValueError(
+            "Invalid model reference '%s'. String model references "
+            "must be of the form 'app_label.ModelName'." % model
+        )
 
-    return format_html_join("", ' {}="{}"', sorted(key_value_attrs)) + format_html_join(
-        "", " {}", sorted(boolean_attrs)
+
+def resolve_callables(mapping):
+    """
+    Generate key/value pairs for the given mapping where the values are
+    evaluated if they're callable.
+    """
+    for k, v in mapping.items():
+        yield k, v() if callable(v) else v
+
+
+def unpickle_named_row(names, values):
+    return create_namedtuple_class(*names)(*values)
+
+
+@functools.lru_cache
+def create_namedtuple_class(*names):
+    # Cache type() with @lru_cache since it's too slow to be called for every
+    # QuerySet evaluation.
+    def __reduce__(self):
+        return unpickle_named_row, (names, tuple(self))
+
+    return type(
+        "Row",
+        (namedtuple("Row", names),),
+        {"__reduce__": __reduce__, "__slots__": ()},
     )
 
 
-class RenderableMixin:
-    def get_context(self):
-        raise NotImplementedError(
-            "Subclasses of RenderableMixin must provide a get_context() method."
-        )
-
-    def render(self, template_name=None, context=None, renderer=None):
-        renderer = renderer or self.renderer
-        template = template_name or self.template_name
-        context = context or self.get_context()
-        return mark_safe(renderer.render(template, context))
-
-    __str__ = render
-    __html__ = render
-
-
-class RenderableFieldMixin(RenderableMixin):
-    def as_field_group(self):
-        return self.render()
-
-    def as_hidden(self):
-        raise NotImplementedError(
-            "Subclasses of RenderableFieldMixin must provide an as_hidden() method."
-        )
-
-    def as_widget(self):
-        raise NotImplementedError(
-            "Subclasses of RenderableFieldMixin must provide an as_widget() method."
-        )
-
-    def __str__(self):
-        """Render this field as an HTML widget."""
-        if self.field.show_hidden_initial:
-            return self.as_widget() + self.as_hidden(only_initial=True)
-        return self.as_widget()
-
-    __html__ = __str__
-
-
-class RenderableFormMixin(RenderableMixin):
-    def as_p(self):
-        """Render as <p> elements."""
-        return self.render(self.template_name_p)
-
-    def as_table(self):
-        """Render as <tr> elements excluding the surrounding <table> tag."""
-        return self.render(self.template_name_table)
-
-    def as_ul(self):
-        """Render as <li> elements excluding the surrounding <ul> tag."""
-        return self.render(self.template_name_ul)
-
-    def as_div(self):
-        """Render as <div> elements."""
-        return self.render(self.template_name_div)
-
-
-class RenderableErrorMixin(RenderableMixin):
-    def as_json(self, escape_html=False):
-        return json.dumps(self.get_json_data(escape_html))
-
-    def as_text(self):
-        return self.render(self.template_name_text)
-
-    def as_ul(self):
-        return self.render(self.template_name_ul)
-
-
-class ErrorDict(dict, RenderableErrorMixin):
+class AltersData:
     """
-    A collection of errors that knows how to display itself in various formats.
-
-    The dictionary keys are the field names, and the values are the errors.
+    Make subclasses preserve the alters_data attribute on overridden methods.
     """
 
-    template_name = "django/forms/errors/dict/default.html"
-    template_name_text = "django/forms/errors/dict/text.txt"
-    template_name_ul = "django/forms/errors/dict/ul.html"
+    def __init_subclass__(cls, **kwargs):
+        for fn_name, fn in vars(cls).items():
+            if callable(fn) and not hasattr(fn, "alters_data"):
+                for base in cls.__bases__:
+                    if base_fn := getattr(base, fn_name, None):
+                        if hasattr(base_fn, "alters_data"):
+                            fn.alters_data = base_fn.alters_data
+                        break
 
-    def __init__(self, *args, renderer=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.renderer = renderer or get_default_renderer()
-
-    def as_data(self):
-        return {f: e.as_data() for f, e in self.items()}
-
-    def get_json_data(self, escape_html=False):
-        return {f: e.get_json_data(escape_html) for f, e in self.items()}
-
-    def get_context(self):
-        return {
-            "errors": self.items(),
-            "error_class": "errorlist",
-        }
+        super().__init_subclass__(**kwargs)
 
 
-class ErrorList(UserList, list, RenderableErrorMixin):
-    """
-    A collection of errors that knows how to display itself in various formats.
-    """
+# RemovedInDjango2028Warning: At the end of the deprecation, remove this
+# function and use .fields.BLANK_CHOICE_LABEL directly instead.
+def get_blank_choice_label():
+    from django.conf import settings
 
-    template_name = "django/forms/errors/list/default.html"
-    template_name_text = "django/forms/errors/list/text.txt"
-    template_name_ul = "django/forms/errors/list/ul.html"
+    from .fields import BLANK_CHOICE_DASH, BLANK_CHOICE_LABEL
 
-    def __init__(self, initlist=None, error_class=None, renderer=None, field_id=None):
-        super().__init__(initlist)
-
-        if error_class is None:
-            self.error_class = "errorlist"
-        else:
-            self.error_class = "errorlist {}".format(error_class)
-        self.renderer = renderer or get_default_renderer()
-        self.field_id = field_id
-
-    def as_data(self):
-        return ValidationError(self.data).error_list
-
-    def copy(self):
-        copy = super().copy()
-        copy.error_class = self.error_class
-        copy.renderer = self.renderer
-        return copy
-
-    def get_json_data(self, escape_html=False):
-        errors = []
-        for error in self.as_data():
-            message = next(iter(error))
-            errors.append(
-                {
-                    "message": escape(message) if escape_html else message,
-                    "code": error.code or "",
-                }
-            )
-        return errors
-
-    def get_context(self):
-        return {
-            "errors": self,
-            "error_class": self.error_class,
-        }
-
-    def __repr__(self):
-        return repr(list(self))
-
-    def __contains__(self, item):
-        return item in list(self)
-
-    def __eq__(self, other):
-        return list(self) == other
-
-    def __getitem__(self, i):
-        error = self.data[i]
-        if isinstance(error, ValidationError):
-            return next(iter(error))
-        return error
-
-    def __reduce_ex__(self, *args, **kwargs):
-        # The `list` reduce function returns an iterator as the fourth element
-        # that is normally used for repopulating. Since we only inherit from
-        # `list` for `isinstance` backward compatibility (Refs #17413) we
-        # nullify this iterator as it would otherwise result in duplicate
-        # entries. (Refs #23594)
-        info = super(UserList, self).__reduce_ex__(*args, **kwargs)
-        return info[:3] + (None, None)
-
-
-# Utilities for time zone support in DateTimeField et al.
-
-
-def from_current_timezone(value):
-    """
-    When time zone support is enabled, convert naive datetimes
-    entered in the current time zone to aware datetimes.
-    """
-    if settings.USE_TZ and value is not None and timezone.is_naive(value):
-        current_timezone = timezone.get_current_timezone()
-        try:
-            if timezone._datetime_ambiguous_or_imaginary(value, current_timezone):
-                raise ValueError("Ambiguous or non-existent time.")
-            return timezone.make_aware(value, current_timezone)
-        except Exception as exc:
-            raise ValidationError(
-                _(
-                    "%(datetime)s couldn’t be interpreted "
-                    "in time zone %(current_timezone)s; it "
-                    "may be ambiguous or it may not exist."
-                ),
-                code="ambiguous_timezone",
-                params={"datetime": value, "current_timezone": current_timezone},
-            ) from exc
-    return value
-
-
-def to_current_timezone(value):
-    """
-    When time zone support is enabled, convert aware datetimes
-    to naive datetimes in the current time zone for display.
-    """
-    if settings.USE_TZ and value is not None and timezone.is_aware(value):
-        return timezone.make_naive(value)
-    return value
+    if settings.USE_BLANK_CHOICE_DASH:
+        return BLANK_CHOICE_DASH[0][1]
+    return BLANK_CHOICE_LABEL

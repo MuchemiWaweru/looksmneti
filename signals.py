@@ -1,65 +1,54 @@
-import logging
-import sys
+from functools import partial
 
-from asgiref.local import Local
+from django.db.models.utils import make_model_tuple
+from django.dispatch import Signal
 
-from django.core.signals import setting_changed
-from django.dispatch import Signal, receiver
-
-from .base import TaskResultStatus
-
-logger = logging.getLogger("django.tasks")
-
-task_enqueued = Signal()
-task_finished = Signal()
-task_started = Signal()
+class_prepared = Signal()
 
 
-@receiver(setting_changed)
-def clear_tasks_handlers(*, setting, **kwargs):
-    """Reset the connection handler whenever the settings change."""
-    if setting == "TASKS":
-        from . import task_backends
+class ModelSignal(Signal):
+    """
+    Signal subclass that allows the sender to be lazily specified as a string
+    of the `app_label.ModelName` form.
+    """
 
-        task_backends._settings = task_backends.settings = (
-            task_backends.configure_settings(None)
+    def _lazy_method(self, method, apps, receiver, sender, **kwargs):
+        from django.db.models.options import Options
+
+        # This partial takes a single optional argument named "sender".
+        partial_method = partial(method, receiver, **kwargs)
+        if isinstance(sender, str):
+            apps = apps or Options.default_apps
+            apps.lazy_model_operation(partial_method, make_model_tuple(sender))
+        else:
+            return partial_method(sender)
+
+    def connect(self, receiver, sender=None, weak=True, dispatch_uid=None, apps=None):
+        self._lazy_method(
+            super().connect,
+            apps,
+            receiver,
+            sender,
+            weak=weak,
+            dispatch_uid=dispatch_uid,
         )
-        task_backends._connections = Local()
+
+    def disconnect(self, receiver=None, sender=None, dispatch_uid=None, apps=None):
+        return self._lazy_method(
+            super().disconnect, apps, receiver, sender, dispatch_uid=dispatch_uid
+        )
 
 
-@receiver(task_enqueued)
-def log_task_enqueued(sender, task_result, **kwargs):
-    logger.debug(
-        "Task id=%s path=%s enqueued backend=%s",
-        task_result.id,
-        task_result.task.module_path,
-        task_result.backend,
-    )
+pre_init = ModelSignal(use_caching=True)
+post_init = ModelSignal(use_caching=True)
 
+pre_save = ModelSignal(use_caching=True)
+post_save = ModelSignal(use_caching=True)
 
-@receiver(task_started)
-def log_task_started(sender, task_result, **kwargs):
-    logger.info(
-        "Task id=%s path=%s state=%s",
-        task_result.id,
-        task_result.task.module_path,
-        task_result.status,
-    )
+pre_delete = ModelSignal(use_caching=True)
+post_delete = ModelSignal(use_caching=True)
 
+m2m_changed = ModelSignal(use_caching=True)
 
-@receiver(task_finished)
-def log_task_finished(sender, task_result, **kwargs):
-    # Signal is sent inside exception handlers, so exc_info() is available.
-    exc_info = sys.exc_info()
-    logger.log(
-        (
-            logging.ERROR
-            if task_result.status == TaskResultStatus.FAILED
-            else logging.INFO
-        ),
-        "Task id=%s path=%s state=%s",
-        task_result.id,
-        task_result.task.module_path,
-        task_result.status,
-        exc_info=exc_info if exc_info[0] else None,
-    )
+pre_migrate = Signal()
+post_migrate = Signal()
